@@ -860,3 +860,18 @@ def test_partial_remaining_stock_shows_group_waitlist_option(upcoming_booking):
     page = client.get('/events/1').text
     assert 'Need more than 1 ticket(s)? Join waitlist' in page
     assert 'max="1"' in page
+
+
+def test_homepage_and_scanner_list_upcoming_events_before_ended_events(upcoming_booking):
+    db, client, booking = upcoming_booking
+    past = Event(title='Old seminar', category='Seminar', venue_id=2,
+                 start_at=now_utc() - timedelta(days=5), end_at=now_utc() - timedelta(days=5) + timedelta(hours=2),
+                 status='published')
+    db.add(past)
+    db.commit()
+    home_html = client.get('/').text
+    assert home_html.index('Event A') < home_html.index('Old seminar')
+
+    client.cookies.set('session', auth_signer.dumps('3'))
+    scanner_html = client.get('/staff/scanner').text
+    assert scanner_html.index('Event A') < scanner_html.index('Old seminar')

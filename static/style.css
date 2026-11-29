@@ -93,6 +93,8 @@ a, button, input, select, textarea { scroll-margin-block: 1rem; }
   --bs-btn-active-border-color: #efd28a;
 }
 .form-control, .form-select { background-color: white; min-height: 44px; max-width: 100%; }
+.form-select { white-space: nowrap; }
+.form-select::picker-icon { display: none; }
 .form-control:focus, .form-select:focus {
   background-color: white;
   border-color: #946815;

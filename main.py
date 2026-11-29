@@ -205,6 +205,9 @@ def api_events(db: Session=Depends(get_db)):
 def home(request: Request, q: str='', category: str='', db: Session=Depends(get_db)):
     events=db.scalars(select(Event).where(Event.status=='published')
                       .options(joinedload(Event.venue)).order_by(Event.start_at)).all()
+    instant = now_utc()
+    events = ([e for e in events if e.start_at > instant]
+              + [e for e in reversed(events) if e.start_at <= instant])
     if q: events=[e for e in events if q.lower() in (e.title + ' ' + e.description).lower()]
     if category: events=[e for e in events if e.category == category]
     cats=sorted(set(db.scalars(select(Event.category).where(Event.status=='published')).all()))
@@ -515,6 +518,9 @@ def cancel_hire(hire_id: int, request: Request, csrf: str=Form(...), db: Session
 def scanner(request: Request, db: Session=Depends(get_db), event_id: int | None=None, result: str=''):
     user = require_role(request,db,'staff','admin')
     events=db.scalars(select(Event).where(Event.status=='published').order_by(Event.start_at)).all()
+    instant = now_utc()
+    events = ([e for e in events if e.end_at >= instant]
+              + [e for e in reversed(events) if e.end_at < instant])
     scan_result = None
     if result:
         try:
