@@ -24,10 +24,20 @@
 {% if queue_has_priority %}
 <p class="small text-secondary mt-3 mb-2">The waitlist has priority for this ticket category.</p>
 {% else %}
-<form method="post" action="/book/{{cat.id}}" class="d-flex gap-2 mt-3"><input type="hidden" name="csrf" value="{{csrf}}"><input type="number" class="form-control" name="quantity" min="1" max="6" value="1" aria-label="Number of tickets" style="max-width:95px"><button class="btn btn-dark flex-grow-1" {% if cat.remaining==0 %}disabled{% endif %}>Book tickets</button></form>
+{% set max_book = [6, cat.remaining]|min if cat.remaining > 0 else 6 %}
+<form method="post" action="/book/{{cat.id}}" class="d-flex gap-2 mt-3"><input type="hidden" name="csrf" value="{{csrf}}"><input type="number" class="form-control" name="quantity" min="1" max="{{max_book}}" value="1" aria-label="Number of tickets" style="max-width:95px"><button class="btn btn-dark flex-grow-1" {% if cat.remaining==0 %}disabled{% endif %}>Book tickets</button></form>
 {% endif %}
 {% if not entry and (queue_has_priority or cat.remaining == 0) %}
 <form method="post" action="/waitlist/{{cat.id}}" class="d-flex gap-2 mt-2"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="quantity" value="1"><button class="btn btn-outline-secondary w-100">Join waitlist (1 ticket)</button></form>
+{% elif not entry and not queue_has_priority and cat.remaining > 0 and cat.remaining < ([6, cat.quantity]|min) %}
+<details class="mt-2">
+  <summary class="small text-secondary">Need more than {{cat.remaining}} ticket(s)? Join waitlist</summary>
+  <form method="post" action="/waitlist/{{cat.id}}" class="d-flex gap-2 mt-2">
+    <input type="hidden" name="csrf" value="{{csrf}}">
+    <input type="number" class="form-control" name="quantity" min="{{cat.remaining + 1}}" max="{{[6, cat.quantity]|min}}" value="{{cat.remaining + 1}}" aria-label="Waitlist ticket quantity" style="max-width:95px">
+    <button class="btn btn-outline-secondary flex-grow-1">Join waitlist</button>
+  </form>
+</details>
 {% endif %}
 {% endif %}
 {% if entry %}

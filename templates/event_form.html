@@ -53,7 +53,7 @@
         <div class="col-md-4">
           <label class="form-label" for="ticket{{number}}-price">Price (LKR)</label>
           <input id="ticket{{number}}-price" name="ticket{{number}}_price" type="number" min="0" step="0.01" class="form-control"
-                 value="{{'%.2f'|format(ticket.price) if ticket else (1000 if primary else 0)}}" required>
+                 value="{{'%.2f'|format(ticket.price) if ticket else (1000 if primary else 0)}}"{% if primary %} required{% endif %}>
         </div>
         <div class="col-md-4">
           <label class="form-label" for="ticket{{number}}-quantity">Quantity</label>

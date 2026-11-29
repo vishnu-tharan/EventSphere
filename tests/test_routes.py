@@ -12,10 +12,9 @@ from agents import MessageBus
 from models import AdminActivity, AgentMessage, Booking, Event, HireRequest, Notification, TicketCategory, User, WaitlistEntry, now_utc
 
 
-def test_admin_and_scanner_refuse_wrong_roles(setup_db):
-    # pytest fixture is defined in test_agents.py; local fixture import below in conftest.py
+def test_admin_and_scanner_refuse_wrong_roles(setup_db, monkeypatch):
     with setup_db() as db:
-        app.dependency_overrides[get_db]=lambda: db
+        monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
         with TestClient(app) as client:
             client.cookies.set('session',auth_signer.dumps('1'))
             assert client.get('/admin').status_code==403
@@ -23,7 +22,6 @@ def test_admin_and_scanner_refuse_wrong_roles(setup_db):
             client.cookies.set('session',auth_signer.dumps('3'))
             assert client.get('/admin').status_code==200
             assert client.get('/staff/scanner').status_code==200
-        app.dependency_overrides.clear()
 
 
 def test_venue_request_returns_attendee_to_hire_after_sign_in(setup_db):
@@ -56,14 +54,13 @@ def test_venue_request_returns_attendee_to_hire_after_sign_in(setup_db):
             app.dependency_overrides.clear()
 
 
-def test_public_api_lists_published_events(setup_db):
+def test_public_api_lists_published_events(setup_db, monkeypatch):
     with setup_db() as db:
-        app.dependency_overrides[get_db]=lambda: db
+        monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
         with TestClient(app) as client:
             response=client.get('/api/public/events')
             assert response.status_code==200
             assert response.json()[0]['title']=='Event A'
-        app.dependency_overrides.clear()
 
 
 def test_unused_ticket_shows_event_ended_after_check_in_closes(setup_db):
@@ -822,3 +819,44 @@ def test_group_waitlist_keeps_priority_over_direct_sales(upcoming_booking):
     direct = client.post('/book/1', data={'csrf': csrf, 'quantity': 1}, follow_redirects=False)
     assert direct.headers['location'].startswith('/bookings')
     assert booking.category.remaining == 0 and tail.status == 'offered'
+
+
+def test_venue_and_registration_validation_blocks_unsafe_inputs(upcoming_booking):
+    db, client, _ = upcoming_booking
+    register_page = client.get('/register').text
+    csrf = re.search(r'name="csrf" value="([^"]+)"', register_page)[1]
+    bad_register = client.post('/register', data={
+        'csrf': csrf, 'name': 'A' * 101, 'email': 'user@example.com', 'password': 'Password123',
+    })
+    assert 'Valid email' in bad_register.text
+    bad_email = client.post('/register', data={
+        'csrf': csrf, 'name': 'Student', 'email': '@', 'password': 'Password123',
+    })
+    assert 'Valid email' in bad_email.text
+    # Query string note parameter cannot spoof an alert banner.
+    assert 'Fake warning' not in client.get('/login', params={'note': 'Fake warning'}).text
+
+    client.cookies.set('session', auth_signer.dumps('3'))
+    csrf = re.search(r'name="csrf" value="([^"]+)"', client.get('/admin/venues/new').text)[1]
+    base_venue = {'csrf': csrf, 'venue_id': 0, 'name': 'New Hall', 'location': 'Campus',
+                  'capacity': 50, 'hourly_rate': '1000', 'hire_open': 'true'}
+    for overrides in (
+        {'hourly_rate': 'nan'},
+        {'hourly_rate': 'inf'},
+        {'name': '   '},
+        {'name': 'X' * 161},
+        {'location': 'Y' * 251},
+        {'image_url': 'javascript:alert(1)'},
+    ):
+        response = client.post('/admin/venues/save', data={**base_venue, **overrides})
+        assert response.status_code == 400
+
+
+def test_partial_remaining_stock_shows_group_waitlist_option(upcoming_booking):
+    db, client, booking = upcoming_booking
+    booking.category.remaining = 1
+    db.commit()
+    client.cookies.set('session', auth_signer.dumps('2'))
+    page = client.get('/events/1').text
+    assert 'Need more than 1 ticket(s)? Join waitlist' in page
+    assert 'max="1"' in page

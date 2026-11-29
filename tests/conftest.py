@@ -2,16 +2,19 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
+import database
 from database import Base
 from models import User,Venue,Event,TicketCategory,now_utc
 from security import hash_password
 
 @pytest.fixture
-def setup_db(tmp_path):
+def setup_db(tmp_path, monkeypatch):
     url='sqlite:///' + str(tmp_path/'tests.db')
     engine=create_engine(url,connect_args={'check_same_thread':False,'timeout':30})
     Base.metadata.create_all(engine)
     Sessions=sessionmaker(bind=engine,expire_on_commit=False)
+    monkeypatch.setattr(database, 'engine', engine)
+    monkeypatch.setattr(database, 'SessionLocal', Sessions)
     with Sessions() as db:
         db.add_all([
             User(name='Alice',email='alice@test.com',role='attendee',password_hash=hash_password('Pass12345')),

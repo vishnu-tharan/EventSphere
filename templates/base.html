@@ -20,18 +20,18 @@
       <div class="navbar-nav me-auto">
         <a class="nav-link" href="/" {% if request.url.path == '/' %}aria-current="page"{% endif %}>Events</a>
         {% if user and user.role=='attendee' %}
-          <a class="nav-link" href="/bookings">My bookings</a>
-          <a class="nav-link" href="/hire">Private hire</a>
-          <a class="nav-link" href="/notifications">Notifications</a>
+          <a class="nav-link" href="/bookings" {% if request.url.path == '/bookings' %}aria-current="page"{% endif %}>My bookings</a>
+          <a class="nav-link" href="/hire" {% if request.url.path.startswith('/hire') %}aria-current="page"{% endif %}>Private hire</a>
+          <a class="nav-link" href="/notifications" {% if request.url.path == '/notifications' %}aria-current="page"{% endif %}>Notifications</a>
         {% endif %}
         {% if user and user.role=='admin' %}
-          <a class="nav-link" href="/admin">Dashboard</a>
-          <a class="nav-link" href="/admin/venues">Venues</a>
-          <a class="nav-link" href="/admin/events/new">Create event</a>
-          <a class="nav-link" href="/admin/hires">Hire approvals</a>
-          <a class="nav-link" href="/staff/scanner">Scanner</a>
+          <a class="nav-link" href="/admin" {% if request.url.path == '/admin' %}aria-current="page"{% endif %}>Dashboard</a>
+          <a class="nav-link" href="/admin/venues" {% if request.url.path.startswith('/admin/venues') %}aria-current="page"{% endif %}>Venues</a>
+          <a class="nav-link" href="/admin/events/new" {% if request.url.path == '/admin/events/new' %}aria-current="page"{% endif %}>Create event</a>
+          <a class="nav-link" href="/admin/hires" {% if request.url.path.startswith('/admin/hires') %}aria-current="page"{% endif %}>Hire approvals</a>
+          <a class="nav-link" href="/staff/scanner" {% if request.url.path == '/staff/scanner' %}aria-current="page"{% endif %}>Scanner</a>
         {% endif %}
-        {% if user and user.role=='staff' %}<a class="nav-link" href="/staff/scanner">QR Scanner</a>{% endif %}
+        {% if user and user.role=='staff' %}<a class="nav-link" href="/staff/scanner" {% if request.url.path == '/staff/scanner' %}aria-current="page"{% endif %}>QR Scanner</a>{% endif %}
       </div>
       <div class="nav-account">
       {% if user %}

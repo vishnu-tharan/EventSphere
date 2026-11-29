@@ -4,6 +4,7 @@ Agents exchange messages through the message bus.
 """
 import json
 import math
+import os
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,7 @@ BUFFER_MINUTES = 30
 HOLD_MINUTES = 5
 MAX_TICKETS = 6
 RESERVED_HIRE_STATUSES = ('pending', 'confirmed')
+LOCAL_TZ = ZoneInfo(os.getenv('APP_TIMEZONE', 'Asia/Colombo'))
 
 
 def result(performative: str, **content):
@@ -231,6 +233,9 @@ class VenueAgent:
                 options = self._alternatives(db, venue, search_start, search_end,
                                              candidate.guest_count, for_hire=True)
                 if not options:
+                    if existing is not None:
+                        existing.status = 'unavailable'
+                        existing.alternatives_json = '[]'
                     return result('REFUSE', reason=reason + '; no suitable venue is available')
 
             if existing is None:
@@ -247,8 +252,8 @@ class VenueAgent:
                 return result('PROPOSE', reason=reason,
                               hire_id=existing.id, alternatives=options)
             hours = (candidate.end_at - candidate.start_at).total_seconds() / 3600
-            # Optional advanced rule: weekend +20% using local Sri Lanka date.
-            local_start = candidate.start_at.replace(tzinfo=timezone.utc).astimezone(ZoneInfo('Asia/Colombo'))
+            # Optional advanced rule: weekend +20% using configured local date.
+            local_start = candidate.start_at.replace(tzinfo=timezone.utc).astimezone(LOCAL_TZ)
             multiplier = 1.2 if local_start.weekday() >= 5 else 1.0
             price = round(hours * venue.hourly_rate * multiplier, 2)
             existing.venue_id = venue.id
@@ -281,6 +286,7 @@ class BookingAgent:
             if not user or not cat:
                 return result('REFUSE', reason='User or ticket category not found')
             event = lock_row(db, Event, cat.event_id)
+            db.refresh(cat)
             if event.status != 'published' or event.start_at <= now_utc():
                 return result('REFUSE', reason='Event is not published or booking has closed')
             if user.role != 'attendee':
@@ -457,8 +463,21 @@ class WaitlistAgent:
             if not user or user.role != 'attendee' or not cat or qty<1 or qty>MAX_TICKETS:
                 return result('REFUSE',reason='Invalid waitlist request')
             event = lock_row(db, Event, cat.event_id)
+            instant = now_utc()
+            stale_offers = db.scalars(select(WaitlistEntry).where(
+                WaitlistEntry.user_id == user_id, WaitlistEntry.category_id == category_id,
+                WaitlistEntry.status == 'offered', WaitlistEntry.expires_at <= instant)
+                .execution_options(populate_existing=True)).all()
+            if stale_offers:
+                for stale in stale_offers:
+                    stale.status = 'expired'
+                    db.execute(update(TicketCategory).where(TicketCategory.id == category_id)
+                               .values(remaining=TicketCategory.remaining + stale.quantity))
+                    bus.send('WaitlistAgent', 'ALL', 'INFORM', {
+                        'user_id': stale.user_id, 'text': f'Waitlist offer #{stale.id} expired.'}, cid)
+                self._offer(bus, category_id, cid)
             db.refresh(cat)
-            if event.status != 'published' or event.start_at <= now_utc():
+            if event.status != 'published' or event.start_at <= instant:
                 return result('REFUSE', reason='Event is not published or booking has closed')
             if qty > cat.quantity:
                 return result('REFUSE', reason='Requested quantity exceeds the ticket category capacity')
@@ -480,7 +499,7 @@ class WaitlistAgent:
             category = db.get(TicketCategory, entry.category_id)
             event = lock_row(db, Event, category.event_id)
             db.refresh(entry)
-            if event.status != 'published' or entry.status not in ('waiting', 'offered'):
+            if event.status != 'published' or event.start_at <= now_utc() or entry.status not in ('waiting', 'offered'):
                 return result('REFUSE', reason='This waitlist entry is no longer active')
             release_hold = entry.status == 'offered'
             entry.status = 'withdrawn'

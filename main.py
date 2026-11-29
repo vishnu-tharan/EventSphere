@@ -21,9 +21,10 @@ from pydantic import BaseModel
 from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session, contains_eager, joinedload, selectinload
 
+import database
 from agents import BUFFER_MINUTES, RESERVED_HIRE_STATUSES, MessageBus, venue_busy_periods
 from calendar_file import event_calendar
-from database import Base, engine, get_db, lock_row, SessionLocal
+from database import Base, get_db, lock_row
 from models import (AdminActivity, AgentMessage, AgentState, Booking, Event, HireRequest, Notification,
                     Ticket, TicketCategory, User, Venue, WaitlistEntry, now_utc)
 from security import hash_password, verify_password
@@ -34,6 +35,7 @@ LOCAL_TZ = ZoneInfo(os.getenv('APP_TIMEZONE', 'Asia/Colombo'))
 auth_signer = URLSafeTimedSerializer(SECRET_KEY, salt='eventsphere-session')
 csrf_signer = URLSafeSerializer(SECRET_KEY, salt='eventsphere-csrf')
 scan_signer = URLSafeTimedSerializer(SECRET_KEY, salt='eventsphere-scan-result')
+flash_signer = URLSafeTimedSerializer(SECRET_KEY, salt='eventsphere-flash')
 templates = Jinja2Templates(directory='templates')
 
 
@@ -84,27 +86,58 @@ def check_csrf(request: Request, csrf: str):
         raise HTTPException(status_code=403, detail='Missing/invalid CSRF token')
 
 
+def read_flash(request: Request) -> str:
+    token = request.cookies.get('flash', '')
+    if not token:
+        return ''
+    try:
+        value = flash_signer.loads(token, max_age=60)
+        return value if isinstance(value, str) else ''
+    except (BadSignature, SignatureExpired):
+        return ''
+
+
 def page(request: Request, name: str, db: Session, **context):
+    flash_note = read_flash(request)
+    if flash_note and not context.get('note'):
+        context['note'] = flash_note
     context.update({
         'request': request, 'user': get_user(request, db),
         'csrf': csrf_signer.dumps(request.state.visitor),
         'fmt': as_local, 'fmt_iso': lambda stamp: as_local(datetime.fromisoformat(stamp)), 'for_input': for_input,
         'now': now_utc(),
     })
-    return templates.TemplateResponse(request, name, context)
+    response = templates.TemplateResponse(request, name, context)
+    if request.cookies.get('flash'):
+        response.delete_cookie('flash', path='/')
+    return response
 
 
 def back(url: str, note: str | None = None):
-    return RedirectResponse(URL(url).include_query_params(note=note) if note else url, status_code=303)
+    response = RedirectResponse(url, status_code=303)
+    if note:
+        response.set_cookie('flash', flash_signer.dumps(note), max_age=60, path='/',
+                            httponly=True, secure=COOKIE_SECURE, samesite='lax')
+    return response
+
+
+def run_waitlist_sweep():
+    with database.SessionLocal() as db:
+        has_expired = db.scalar(select(WaitlistEntry.id).where(
+            WaitlistEntry.status == 'offered',
+            WaitlistEntry.expires_at <= now_utc(),
+        ).limit(1)) is not None
+        if not has_expired:
+            return
+        MessageBus(db).send('Scheduler', 'WaitlistAgent', 'REQUEST', {'action': 'sweep'})
+        db.commit()
 
 
 async def waitlist_loop():
     while True:
         await asyncio.sleep(30)
         try:
-            with SessionLocal() as db:
-                MessageBus(db).send('Scheduler','WaitlistAgent','REQUEST',{'action':'sweep'})
-                db.commit()
+            await asyncio.to_thread(run_waitlist_sweep)
         except Exception as exc:
             # The next sweep retries. In production, check the host logs.
             print('Waitlist sweep error:', type(exc).__name__, str(exc), flush=True)
@@ -114,11 +147,11 @@ async def waitlist_loop():
 async def lifespan(app: FastAPI):
     if os.getenv('RENDER') and SECRET_KEY == 'LOCAL-ONLY-CHANGE-ME':
         raise RuntimeError('Set a strong SECRET_KEY environment variable on Render')
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=database.engine)
     from seed import seed, update_seed_labels
     # Honor the previous setup setting on existing deployments.
     setup_accounts = os.getenv('SETUP_ACCOUNTS', os.getenv('SEED_DEMO', '')).strip() == '1'
-    with SessionLocal() as db:
+    with database.SessionLocal() as db:
         if setup_accounts:
             seed(db, sample_data=os.getenv('SEED_SAMPLE_DATA', '').strip() == '1')
         else:
@@ -163,17 +196,30 @@ class PublicEvent(BaseModel):
 
 @app.get('/api/public/events', response_model=list[PublicEvent])
 def api_events(db: Session=Depends(get_db)):
-    return [PublicEvent(id=e.id,title=e.title,category=e.category,venue=e.venue.name,status=e.status)
-            for e in db.scalars(select(Event).where(Event.status=='published')).all()]
+    events = db.scalars(select(Event).where(Event.status == 'published').options(joinedload(Event.venue))).all()
+    return [PublicEvent(id=e.id, title=e.title, category=e.category, venue=e.venue.name, status=e.status)
+            for e in events]
 
 
 @app.get('/', response_class=HTMLResponse)
-def home(request: Request, q: str='', category: str='', note: str='', db: Session=Depends(get_db)):
-    events=db.scalars(select(Event).where(Event.status=='published').order_by(Event.start_at)).all()
+def home(request: Request, q: str='', category: str='', db: Session=Depends(get_db)):
+    events=db.scalars(select(Event).where(Event.status=='published')
+                      .options(joinedload(Event.venue)).order_by(Event.start_at)).all()
     if q: events=[e for e in events if q.lower() in (e.title + ' ' + e.description).lower()]
     if category: events=[e for e in events if e.category == category]
     cats=sorted(set(db.scalars(select(Event.category).where(Event.status=='published')).all()))
-    return page(request,'home.html',db,events=events,categories=cats,q=q,category=category,note=note)
+    return page(request,'home.html',db,events=events,categories=cats,q=q,category=category)
+
+
+def valid_email(email: str) -> bool:
+    if not 3 <= len(email) <= 250 or any(ch.isspace() for ch in email) or email.count('@') != 1:
+        return False
+    local, domain = email.split('@', 1)
+    return bool(local) and '.' in domain and not domain.startswith('.') and not domain.endswith('.')
+
+
+def valid_image_url(url: str) -> bool:
+    return not url or url.startswith(('https://', 'http://', '/'))
 
 
 @app.get('/register')
@@ -185,20 +231,22 @@ def register_page(request: Request, db: Session=Depends(get_db)):
 def register(request: Request, name: str=Form(...), email: str=Form(...),
              password: str=Form(...), csrf: str=Form(...), db: Session=Depends(get_db)):
     check_csrf(request,csrf)
-    email=email.strip().lower()
-    if '@' not in email or len(password)<8 or not name.strip():
-        return page(request,'auth.html',db,mode='register',error='Valid email, name and password (8+ chars) required')
+    name = name.strip()
+    email = email.strip().lower()
+    if not valid_email(email) or not 8 <= len(password) <= 128 or not 1 <= len(name) <= 100:
+        return page(request,'auth.html',db,mode='register',
+                    error='Valid email (up to 250 chars), name (up to 100 chars), and password (8-128 chars) required')
     if db.scalar(select(User).where(User.email==email)):
         return page(request,'auth.html',db,mode='register',error='This email is already registered')
-    user=User(name=name.strip(),email=email,password_hash=hash_password(password),role='attendee')
+    user=User(name=name,email=email,password_hash=hash_password(password),role='attendee')
     db.add(user); db.commit()
     return back('/login','Account created; please sign in')
 
 
 @app.get('/login')
-def login_page(request: Request, note: str='', db: Session=Depends(get_db),
+def login_page(request: Request, db: Session=Depends(get_db),
                venue_request: bool=False):
-    return page(request,'auth.html',db,mode='login',note=note,venue_request=venue_request)
+    return page(request,'auth.html',db,mode='login',venue_request=venue_request)
 
 
 @app.post('/login')
@@ -227,7 +275,7 @@ def logout(request: Request, csrf: str=Form(...)):
 
 
 @app.get('/events/{event_id}')
-def event_page(event_id: int, request: Request, note: str='', db: Session=Depends(get_db)):
+def event_page(event_id: int, request: Request, db: Session=Depends(get_db)):
     event=db.get(Event,event_id)
     if not event or event.status!='published':
         raise HTTPException(404,'Published event not found')
@@ -245,7 +293,7 @@ def event_page(event_id: int, request: Request, note: str='', db: Session=Depend
             select(WaitlistEntry.category_id).join(TicketCategory)
             .where(TicketCategory.event_id == event.id, WaitlistEntry.status == 'waiting').distinct()
         ))
-    return page(request, 'event.html', db, event=event, note=note, waitlist=waitlist,
+    return page(request, 'event.html', db, event=event, waitlist=waitlist,
                 queued_categories=queued_categories)
 
 
@@ -270,10 +318,12 @@ def book(category_id: int,request: Request,quantity: int=Form(...),csrf: str=For
 
 
 @app.get('/bookings')
-def bookings_page(request: Request,note: str='',db: Session=Depends(get_db)):
+def bookings_page(request: Request, db: Session=Depends(get_db)):
     user=require_role(request,db,'attendee')
-    bookings=db.scalars(select(Booking).where(Booking.user_id==user.id).order_by(Booking.id.desc())).all()
-    return page(request,'bookings.html',db,bookings=bookings,note=note)
+    bookings=db.scalars(select(Booking).where(Booking.user_id==user.id)
+                        .options(joinedload(Booking.event), joinedload(Booking.category), selectinload(Booking.tickets))
+                        .order_by(Booking.id.desc())).all()
+    return page(request,'bookings.html',db,bookings=bookings)
 
 
 @app.get('/bookings/{booking_id}/calendar.ics')
@@ -358,14 +408,15 @@ def notifications(request: Request, db: Session=Depends(get_db)):
 
 
 @app.get('/hire')
-def hire_page(request: Request,note: str='',db: Session=Depends(get_db)):
+def hire_page(request: Request, db: Session=Depends(get_db)):
     if get_user(request, db) is None:
         return back('/login?venue_request=1')
     user=require_role(request,db,'attendee')
     venues=db.scalars(select(Venue).where(Venue.hire_open.is_(True))).all()
     hires=db.scalars(select(HireRequest).where(HireRequest.user_id==user.id)
+                     .options(joinedload(HireRequest.venue))
                      .order_by(HireRequest.id.desc())).all()
-    return page(request,'hire.html',db,venues=venues,hires=hires,note=note,json_loads=json.loads,
+    return page(request,'hire.html',db,venues=venues,hires=hires,json_loads=json.loads,
                 cancellable_statuses=RESERVED_HIRE_STATUSES)
 
 
@@ -504,7 +555,7 @@ def event_status_at(instant: datetime):
 
 
 @app.get('/admin')
-def admin(request: Request, db: Session=Depends(get_db), note: str='',
+def admin(request: Request, db: Session=Depends(get_db),
           conversation_id: str='', before: int | None=None, q: str='', status: str='',
           activity: bool=False):
     require_role(request, db, 'admin')
@@ -544,7 +595,7 @@ def admin(request: Request, db: Session=Depends(get_db), note: str='',
     older_than = messages[119].id if len(messages) > 120 else None
     states=db.scalars(select(AgentState).order_by(AgentState.agent,AgentState.key).limit(100)).all()
     return page(request, 'admin.html', db, stats=stats, messages=messages[:120], states=states,
-                note=note, conversation_id=conversation_id, before=before, older_than=older_than,
+                conversation_id=conversation_id, before=before, older_than=older_than,
                 q=q, status=status, pending_hires=pending_hires,
                 show_activity=activity or bool(conversation_id) or before is not None)
 
@@ -564,7 +615,7 @@ def admin_activity(request: Request, db: Session=Depends(get_db), before: int | 
 
 @app.get('/admin/events/{event_id}/manage')
 def manage_event(event_id: int, request: Request, db: Session=Depends(get_db), q: str='',
-                 before: int | None=None, note: str=''):
+                 before: int | None=None):
     require_role(request, db, 'admin')
     instant = now_utc()
     event_row = db.execute(
@@ -624,7 +675,7 @@ def manage_event(event_id: int, request: Request, db: Session=Depends(get_db), q
         total_refunds=sum(row.refunds for row in category_sales.values()),
         net_revenue=sum(row.revenue for row in category_sales.values()),
         bookings=rows[:30], waitlist=entries, q=q, before=before,
-        older_than=rows[29][0].id if len(rows) > 30 else None, note=note,
+        older_than=rows[29][0].id if len(rows) > 30 else None,
     )
     response.headers['Cache-Control'] = 'private, no-store'
     return response
@@ -692,7 +743,13 @@ def venue_save(request: Request,venue_id: int=Form(0),name: str=Form(...),
                csrf: str=Form(...),db: Session=Depends(get_db)):
     check_csrf(request,csrf)
     require_role(request,db,'admin')
-    if capacity<1 or hourly_rate<0:raise HTTPException(400,'Invalid capacity or hourly price')
+    name, location, image_url = name.strip(), location.strip(), image_url.strip()
+    if capacity < 1 or not math.isfinite(hourly_rate) or hourly_rate < 0:
+        raise HTTPException(400, 'Invalid capacity or hourly price')
+    if not 1 <= len(name) <= 160 or not 1 <= len(location) <= 250:
+        raise HTTPException(400, 'Enter a venue name (up to 160 chars) and location (up to 250 chars)')
+    if not valid_image_url(image_url):
+        raise HTTPException(400, 'Image URL must start with https://, http://, or /')
     venue=lock_row(db, Venue, venue_id) if venue_id else Venue()
     if venue_id and not venue:raise HTTPException(404,'Venue not found')
     if venue_id:
@@ -708,7 +765,7 @@ def venue_save(request: Request,venue_id: int=Form(0),name: str=Form(...),
         if over_capacity_hire is not None:
             raise HTTPException(409, 'Capacity is below the guest count of an existing hire')
     if not venue_id:db.add(venue)
-    venue.name=name.strip();venue.location=location.strip();venue.capacity=capacity
+    venue.name=name;venue.location=location;venue.capacity=capacity
     venue.description=description;venue.image_url=image_url;venue.hourly_rate=hourly_rate
     venue.hire_open=hire_open
     db.commit()
@@ -736,7 +793,7 @@ def event_save(request: Request,title: str=Form(...),category: str=Form(...),
                  venue_id: int=Form(...),start_at: str=Form(...),end_at: str=Form(...),
                  description: str=Form(''),status: str=Form('draft'),
                  ticket1_name: str=Form(...),ticket1_price: float=Form(...),ticket1_quantity: int=Form(...),
-                 ticket2_name: str=Form(''),ticket2_price: float=Form(0),ticket2_quantity: int=Form(0),
+                 ticket2_name: str=Form(''),ticket2_price: str=Form('0'),ticket2_quantity: int=Form(0),
                  csrf: str=Form(...),db: Session=Depends(get_db), event_id: int | None=None):
     check_csrf(request,csrf)
     require_role(request,db,'admin')
@@ -755,15 +812,19 @@ def event_save(request: Request,title: str=Form(...),category: str=Form(...),
     if status not in ('draft','published'):raise HTTPException(400,'Incorrect event status')
     starts=to_utc(start_at);ends=to_utc(end_at)
     if ends<=starts:raise HTTPException(400,'End time must be later')
+    try:
+        parsed_ticket2_price = float(ticket2_price.strip()) if ticket2_price.strip() else 0.0
+    except ValueError as exc:
+        raise HTTPException(400, 'Invalid ticket quantity/price') from exc
     if (ticket1_quantity <= 0 or ticket2_quantity < 0
-            or not all(math.isfinite(price) and price >= 0 for price in (ticket1_price, ticket2_price))):
+            or not all(math.isfinite(price) and price >= 0 for price in (ticket1_price, parsed_ticket2_price))):
         raise HTTPException(400,'Invalid ticket quantity/price')
     title, category = title.strip(), category.strip()
     if not 1 <= len(title) <= 180 or not 1 <= len(category) <= 80:
         raise HTTPException(400, 'Enter a title and category within the allowed lengths')
     allocations = [(ticket1_name.strip(), ticket1_price, ticket1_quantity)]
     if ticket2_quantity > 0:
-        allocations.append((ticket2_name.strip(), ticket2_price, ticket2_quantity))
+        allocations.append((ticket2_name.strip(), parsed_ticket2_price, ticket2_quantity))
     if any(not 1 <= len(name) <= 100 for name, _, _ in allocations):
         raise HTTPException(400, 'Enter a name of up to 100 characters for each ticket category')
     ticket_quantity = ticket1_quantity + ticket2_quantity
@@ -824,7 +885,7 @@ def schedule_version(event: Event) -> str:
 
 
 @app.api_route('/admin/events/{event_id}/schedule', methods=['GET', 'POST'], include_in_schema=False)
-def event_schedule(event_id: int, request: Request, db: Session=Depends(get_db), note: str='',
+def event_schedule(event_id: int, request: Request, db: Session=Depends(get_db),
                    csrf: str=Form(''), venue_id: int=Form(0), start_at: str=Form(''),
                    end_at: str=Form(''), version: str=Form('')):
     admin_user = require_role(request, db, 'admin')
@@ -844,7 +905,7 @@ def event_schedule(event_id: int, request: Request, db: Session=Depends(get_db),
     if not saving:
         venues = db.scalars(select(Venue).order_by(Venue.name, Venue.id)).all()
         return page(request, 'event_schedule.html', db, event=event, venues=venues,
-                    version=current_version, note=note)
+                    version=current_version)
 
     form_url = f'/admin/events/{event.id}/schedule'
     if version != current_version:
@@ -883,7 +944,7 @@ def event_schedule(event_id: int, request: Request, db: Session=Depends(get_db),
         bus.send('Admin', 'ALL', 'INFORM', {
             'user_id': user_id,
             'text': f'{event.title} schedule changed. Previous: {old_schedule}. New: {new_schedule}. Times are in Sri Lanka.',
-        })
+        }, decision['conversation_id'])
     db.add(AdminActivity(admin_id=admin_user.id, action='Updated event schedule',
                          details=f'{event.title} (event #{event.id}). Previous: {old_schedule}. New: {new_schedule}.'))
     db.commit()
@@ -913,7 +974,7 @@ def event_cancel(event_id: int, request: Request, csrf: str=Form(...), db: Sessi
 @app.get('/admin/hires')
 def admin_hires(request: Request, db: Session=Depends(get_db), status: str=''):
     require_role(request,db,'admin')
-    query = select(HireRequest).order_by(HireRequest.id.desc())
+    query = select(HireRequest).options(joinedload(HireRequest.user), joinedload(HireRequest.venue)).order_by(HireRequest.id.desc())
     if status == 'pending':
         query = query.where(HireRequest.status == 'pending')
     return page(request, 'admin_hires.html', db, hires=db.scalars(query).all(), pending_only=status == 'pending')

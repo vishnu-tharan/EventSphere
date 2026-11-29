@@ -4,9 +4,9 @@
 {% if mode == 'login' and venue_request %}
 <input type="hidden" name="venue_request" value="1">
 {% endif %}
-{% if mode=='register' %}<label class="form-label" for="auth-name">Full name</label><input class="form-control mb-3" id="auth-name" name="name" autocomplete="name" required>{% endif %}
-<label class="form-label" for="auth-email">Email</label><input class="form-control mb-3" id="auth-email" name="email" type="email" autocomplete="username" required>
-<label class="form-label" for="auth-password">Password</label><input class="form-control mb-3" id="auth-password" name="password" type="password" autocomplete="{{'new-password' if mode=='register' else 'current-password'}}" minlength="8" required>
+{% if mode=='register' %}<label class="form-label" for="auth-name">Full name</label><input class="form-control mb-3" id="auth-name" name="name" maxlength="100" autocomplete="name" required>{% endif %}
+<label class="form-label" for="auth-email">Email</label><input class="form-control mb-3" id="auth-email" name="email" type="email" maxlength="250" autocomplete="username" required>
+<label class="form-label" for="auth-password">Password</label><input class="form-control mb-3" id="auth-password" name="password" type="password" autocomplete="{{'new-password' if mode=='register' else 'current-password'}}" minlength="8" maxlength="128" required>
 <button class="btn btn-dark w-100">{{'Register' if mode=='register' else 'Sign in'}}</button></form>
 <div class="small mt-3">{% if mode=='register' %}Have an account? <a href="/login">Sign in</a>{% else %}New attendee? <a href="/register">Register</a>{% endif %}</div>
 </div></div>{% endblock %}

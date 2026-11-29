@@ -285,3 +285,71 @@ def test_hire_prices_weekends_at_twenty_percent_more(setup_db):
                          purpose='Club meeting', guest_count=5)
             assert reply['performative'] == 'AGREE'
             assert reply['content']['price'] == expected
+
+
+def test_waitlist_join_expires_stale_offer_and_reoffers_fairly(setup_db):
+    with setup_db() as db:
+        db.get(TicketCategory, 1).remaining = 0
+        stale = WaitlistEntry(user_id=1, category_id=1, quantity=1, status='offered',
+                              expires_at=now_utc() - timedelta(seconds=10))
+        waiting = WaitlistEntry(user_id=2, category_id=1, quantity=1, status='waiting')
+        db.add_all([stale, waiting])
+        db.commit()
+
+        rejoined = send(db, 'WaitlistAgent', 'join', user_id=1, category_id=1, quantity=1)
+        assert rejoined['performative'] == 'AGREE'
+        db.refresh(stale)
+        db.refresh(waiting)
+        assert stale.status == 'expired'
+        assert waiting.status == 'offered'
+        assert db.get(TicketCategory, 1).remaining == 0
+
+
+def test_waitlist_leave_refuses_after_event_starts(setup_db):
+    with setup_db() as db:
+        event = db.get(Event, 1)
+        event.start_at = now_utc() - timedelta(minutes=5)
+        entry = WaitlistEntry(user_id=1, category_id=1, quantity=1, status='waiting')
+        db.add(entry)
+        db.commit()
+        reply = send(db, 'WaitlistAgent', 'leave', entry_id=entry.id, user_id=1)
+        assert reply['performative'] == 'REFUSE'
+        assert entry.status == 'waiting'
+
+
+def test_accept_alternative_clears_proposal_when_no_venue_remains(setup_db):
+    with setup_db() as db:
+        event = db.get(Event, 1)
+        proposed = send(db, 'VenueAgent', 'request_hire', user_id=1, venue_id=1,
+                        start_at=event.start_at.isoformat(), end_at=event.end_at.isoformat(),
+                        purpose='Club meeting', guest_count=5)
+        assert proposed['performative'] == 'PROPOSE'
+        hire_id = proposed['content']['hire_id']
+        option = proposed['content']['alternatives'][0]
+        db.get(Venue, 1).hire_open = False
+        db.get(Venue, 2).hire_open = False
+        db.commit()
+
+        refused = send(db, 'VenueAgent', 'accept_alternative', hire_id=hire_id, user_id=1,
+                       venue_id=option['venue_id'], start_at=option['start_at'], end_at=option['end_at'])
+        assert refused['performative'] == 'REFUSE'
+        from models import HireRequest
+        hire = db.get(HireRequest, hire_id)
+        assert hire.status == 'unavailable'
+        assert hire.alternatives_json == '[]'
+
+
+def test_run_waitlist_sweep_skips_logging_when_nothing_expired(setup_db):
+    from main import run_waitlist_sweep
+    run_waitlist_sweep()
+    with setup_db() as db:
+        assert db.scalars(select(AgentMessage)).all() == []
+        db.get(TicketCategory, 1).remaining = 0
+        db.add(WaitlistEntry(user_id=1, category_id=1, quantity=1, status='offered',
+                             expires_at=now_utc() - timedelta(seconds=5)))
+        db.commit()
+    run_waitlist_sweep()
+    with setup_db() as db:
+        messages = db.scalars(select(AgentMessage)).all()
+        assert len(messages) >= 2
+        assert db.get(TicketCategory, 1).remaining == 1
